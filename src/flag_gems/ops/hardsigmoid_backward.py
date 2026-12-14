@@ -22,17 +22,10 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 _MAX_NDIM = 8
-_ALIGN = 65536  # every autotuned BLOCK divides this
-_MAX_GRID = 65535
 
-
-# Fixed launch shape (swept on this card): 16384 elements per program on a
-# persistent 48-program grid reaches the bandwidth roofline; num_warps>1
-# costs 2-4x on this backend, so the autotune search is replaced by the
-# host-side pick (autotune inside do_bench can also abort the process).
-_FLAT_BLOCK = 16384
-_FLAT_CAP = 48
-_FLAT_WARPS = 1
+_FLAT_BLOCK = 1024
+_ELEMS_PER_THREAD = 2
+_WARP = 64
 
 
 @triton.jit
@@ -42,65 +35,32 @@ def _hsb_flat(
     o_ptr,
     n_elements,
     BLOCK: tl.constexpr,
-    CAP: tl.constexpr,
-    CHUNKED: tl.constexpr,
     EVEN: tl.constexpr,
     FP64: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    nprog = tl.num_programs(0)
-    if CHUNKED:
-        # each CTA owns one contiguous, BLOCK-aligned span of the array
-        span = tl.cdiv(tl.cdiv(n_elements, nprog), BLOCK) * BLOCK
-        lo = pid * span
-        hi = tl.minimum(lo + span, n_elements)
-        for start in range(lo, hi, BLOCK):
-            offs = start + tl.arange(0, BLOCK)
-            if EVEN:
-                g = tl.load(g_ptr + offs)
-                s = tl.load(s_ptr + offs)
-            else:
-                m = offs < n_elements
-                g = tl.load(g_ptr + offs, mask=m, other=0.0)
-                s = tl.load(s_ptr + offs, mask=m, other=0.0)
-            # aten rounds once, from fp32, so a native fp16/bf16 multiply
-            # disagrees by 1 ULP on about a third of the elements. The upcast
-            # is free on a bandwidth-bound kernel.
-            if FP64:
-                gf = g
-                sf = s
-            else:
-                gf = g.to(tl.float32)
-                sf = s.to(tl.float32)
-            r = tl.where(tl.abs(sf) < 3.0, gf * 0.16666666666666666, 0.0)
-            ro = r.to(o_ptr.dtype.element_ty)
-            if EVEN:
-                tl.store(o_ptr + offs, ro)
-            else:
-                tl.store(o_ptr + offs, ro, mask=m)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if EVEN:
+        g = tl.load(g_ptr + offs)
+        s = tl.load(s_ptr + offs)
     else:
-        step = nprog * BLOCK
-        for start in range(pid * BLOCK, n_elements, step):
-            offs = start + tl.arange(0, BLOCK)
-            if EVEN:
-                g = tl.load(g_ptr + offs)
-                s = tl.load(s_ptr + offs)
-            else:
-                m = offs < n_elements
-                g = tl.load(g_ptr + offs, mask=m, other=0.0)
-                s = tl.load(s_ptr + offs, mask=m, other=0.0)
-            if FP64:
-                gf = g
-                sf = s
-            else:
-                gf = g.to(tl.float32)
-                sf = s.to(tl.float32)
-            r = tl.where(tl.abs(sf) < 3.0, gf * 0.16666666666666666, 0.0)
-            ro = r.to(o_ptr.dtype.element_ty)
-            if EVEN:
-                tl.store(o_ptr + offs, ro)
-            else:
-                tl.store(o_ptr + offs, ro, mask=m)
+        m = offs < n_elements
+        g = tl.load(g_ptr + offs, mask=m, other=0.0)
+        s = tl.load(s_ptr + offs, mask=m, other=0.0)
+    # aten rounds once, from fp32, so a native fp16/bf16 multiply disagrees by
+    # 1 ULP on about a third of the elements. The upcast is free on a
+    # bandwidth-bound kernel.
+    if FP64:
+        gf = g
+        sf = s
+    else:
+        gf = g.to(tl.float32)
+        sf = s.to(tl.float32)
+    r = tl.where(tl.abs(sf) < 3.0, gf * 0.16666666666666666, 0.0)
+    ro = r.to(o_ptr.dtype.element_ty)
+    if EVEN:
+        tl.store(o_ptr + offs, ro)
+    else:
+        tl.store(o_ptr + offs, ro, mask=m)
 
 
 @triton.jit
@@ -115,54 +75,53 @@ def _hsb_strided(
     FP64: tl.constexpr,
 ):
     # p_ptr: int32 [dims(8) | grad strides(8) | self strides(8)]
-    pid = tl.program_id(0)
-    step = tl.num_programs(0) * BLOCK
-    for start in range(pid * BLOCK, n_elements, step):
-        offs = start + tl.arange(0, BLOCK)
-        mask = offs < n_elements
-        rem = offs
-        goff = tl.zeros([BLOCK], dtype=tl.int32)
-        soff = tl.zeros([BLOCK], dtype=tl.int32)
-        for k in tl.static_range(NDIM):
-            d = NDIM - 1 - k
-            sz = tl.load(p_ptr + d)
-            gs = tl.load(p_ptr + 8 + d)
-            ss = tl.load(p_ptr + 16 + d)
-            idx = rem % sz
-            rem = rem // sz
-            goff += idx * gs
-            soff += idx * ss
-        g = tl.load(g_ptr + goff, mask=mask, other=0.0)
-        s = tl.load(s_ptr + soff, mask=mask, other=0.0)
-        if FP64:
-            gf = g
-            sf = s
-        else:
-            gf = g.to(tl.float32)
-            sf = s.to(tl.float32)
-        r = tl.where(tl.abs(sf) < 3.0, gf * 0.16666666666666666, 0.0)
-        ro = r.to(o_ptr.dtype.element_ty)
-        tl.store(o_ptr + offs, ro, mask=mask)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    rem = offs
+    goff = tl.zeros([BLOCK], dtype=tl.int32)
+    soff = tl.zeros([BLOCK], dtype=tl.int32)
+    for k in tl.static_range(NDIM):
+        d = NDIM - 1 - k
+        sz = tl.load(p_ptr + d)
+        gs = tl.load(p_ptr + 8 + d)
+        ss = tl.load(p_ptr + 16 + d)
+        idx = rem % sz
+        rem = rem // sz
+        goff += idx * gs
+        soff += idx * ss
+    g = tl.load(g_ptr + goff, mask=mask, other=0.0)
+    s = tl.load(s_ptr + soff, mask=mask, other=0.0)
+    if FP64:
+        gf = g
+        sf = s
+    else:
+        gf = g.to(tl.float32)
+        sf = s.to(tl.float32)
+    r = tl.where(tl.abs(sf) < 3.0, gf * 0.16666666666666666, 0.0)
+    ro = r.to(o_ptr.dtype.element_ty)
+    tl.store(o_ptr + offs, ro, mask=mask)
 
 
-def _flat_launch(g, s, out, n, even, fp64):
-    # shrink the tile for launch-bound sizes (a 16K-wide masked block on a 4K
-    # tensor costs a few us more than an exactly sized one)
+def _launch_shape(n):
+    # shrink the tile for launch-bound sizes, but never below one warp's worth
+    # of work, which would starve each lane of access width
     block = _FLAT_BLOCK
-    while block > n:
+    while block > n and block > _WARP * _ELEMS_PER_THREAD:
         block //= 2
-    grid = (min(triton.cdiv(n, block), _FLAT_CAP),)
-    _hsb_flat[grid](
+    return block, block // (_WARP * _ELEMS_PER_THREAD)
+
+
+def _flat_launch(g, s, out, n, fp64):
+    block, warps = _launch_shape(n)
+    _hsb_flat[(triton.cdiv(n, block),)](
         g,
         s,
         out,
         n,
         BLOCK=block,
-        CAP=_FLAT_CAP,
-        CHUNKED=False,
-        EVEN=even,
+        EVEN=(n % block) == 0,
         FP64=fp64,
-        num_warps=_FLAT_WARPS,
+        num_warps=warps,
     )
 
 
@@ -171,13 +130,6 @@ def _numel(shape):
     for d in shape:
         n *= int(d)
     return n
-
-
-def _grid_for(n, block):
-    total = triton.cdiv(n, block)
-    if total > _MAX_GRID:
-        total = _MAX_GRID
-    return (total,)
 
 
 def hardsigmoid_backward(grad_output, self):
@@ -192,14 +144,7 @@ def hardsigmoid_backward(grad_output, self):
         out = torch.empty_like(grad_output)
         if n == 0:
             return out
-        _flat_launch(
-            grad_output,
-            self,
-            out,
-            n,
-            (n % _ALIGN) == 0,
-            grad_output.dtype is torch.float64,
-        )
+        _flat_launch(grad_output, self, out, n, grad_output.dtype is torch.float64)
         return out
 
     shape = torch.broadcast_shapes(grad_output.shape, self.shape)
@@ -243,16 +188,17 @@ def hardsigmoid_backward(grad_output, self):
         device=grad_output.device,
     )
 
-    _hsb_strided[_grid_for(n, 1024)](
+    block, warps = _launch_shape(n)
+    _hsb_strided[(triton.cdiv(n, block),)](
         grad_output,
         self,
         out,
         params,
         n,
-        BLOCK=1024,
+        BLOCK=block,
         NDIM=ndim,
         FP64=(out_dtype == torch.float64),
-        num_warps=1,
+        num_warps=warps,
     )
     return out
 
