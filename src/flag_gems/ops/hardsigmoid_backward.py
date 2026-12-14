@@ -45,7 +45,7 @@ def _hsb_flat(
     CAP: tl.constexpr,
     CHUNKED: tl.constexpr,
     EVEN: tl.constexpr,
-    NATIVE: tl.constexpr,
+    FP64: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -63,12 +63,16 @@ def _hsb_flat(
                 m = offs < n_elements
                 g = tl.load(g_ptr + offs, mask=m, other=0.0)
                 s = tl.load(s_ptr + offs, mask=m, other=0.0)
-            if NATIVE:
-                r = tl.where(tl.abs(s) < 3.0, g * 0.16666666666666666, 0.0)
+            # aten rounds once, from fp32, so a native fp16/bf16 multiply
+            # disagrees by 1 ULP on about a third of the elements. The upcast
+            # is free on a bandwidth-bound kernel.
+            if FP64:
+                gf = g
+                sf = s
             else:
                 gf = g.to(tl.float32)
                 sf = s.to(tl.float32)
-                r = tl.where(tl.abs(sf) < 3.0, gf * 0.16666666666666666, 0.0)
+            r = tl.where(tl.abs(sf) < 3.0, gf * 0.16666666666666666, 0.0)
             ro = r.to(o_ptr.dtype.element_ty)
             if EVEN:
                 tl.store(o_ptr + offs, ro)
@@ -85,12 +89,13 @@ def _hsb_flat(
                 m = offs < n_elements
                 g = tl.load(g_ptr + offs, mask=m, other=0.0)
                 s = tl.load(s_ptr + offs, mask=m, other=0.0)
-            if NATIVE:
-                r = tl.where(tl.abs(s) < 3.0, g * 0.16666666666666666, 0.0)
+            if FP64:
+                gf = g
+                sf = s
             else:
                 gf = g.to(tl.float32)
                 sf = s.to(tl.float32)
-                r = tl.where(tl.abs(sf) < 3.0, gf * 0.16666666666666666, 0.0)
+            r = tl.where(tl.abs(sf) < 3.0, gf * 0.16666666666666666, 0.0)
             ro = r.to(o_ptr.dtype.element_ty)
             if EVEN:
                 tl.store(o_ptr + offs, ro)
@@ -140,7 +145,7 @@ def _hsb_strided(
         tl.store(o_ptr + offs, ro, mask=mask)
 
 
-def _flat_launch(g, s, out, n, even, native):
+def _flat_launch(g, s, out, n, even, fp64):
     # shrink the tile for launch-bound sizes (a 16K-wide masked block on a 4K
     # tensor costs a few us more than an exactly sized one)
     block = _FLAT_BLOCK
@@ -156,7 +161,7 @@ def _flat_launch(g, s, out, n, even, native):
         CAP=_FLAT_CAP,
         CHUNKED=False,
         EVEN=even,
-        NATIVE=native,
+        FP64=fp64,
         num_warps=_FLAT_WARPS,
     )
 
@@ -193,7 +198,7 @@ def hardsigmoid_backward(grad_output, self):
             out,
             n,
             (n % _ALIGN) == 0,
-            grad_output.dtype is not torch.float32,
+            grad_output.dtype is torch.float64,
         )
         return out
 
@@ -214,7 +219,11 @@ def hardsigmoid_backward(grad_output, self):
         if d == 1:
             continue
         if cdims and cg[-1] == gd * d and cs[-1] == sd * d:
+            # the merged axis is indexed from its innermost element, so it
+            # inherits the inner stride, not the outer one it spans
             cdims[-1] *= d
+            cg[-1] = gd
+            cs[-1] = sd
         else:
             cdims.append(d)
             cg.append(gd)

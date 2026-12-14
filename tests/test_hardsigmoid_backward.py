@@ -36,3 +36,32 @@ def test_hardsigmoid_backward(shape, dtype):
     res_out = flag_gems.hardsigmoid_backward(grad_output, inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+# Views whose innermost dimensions are contiguous with each other but not with
+# the enclosing ones, which is what the host-side dimension collapsing folds.
+@pytest.mark.hardsigmoid_backward
+@pytest.mark.parametrize(
+    "view",
+    [
+        lambda t: t[:6, :4, :],
+        lambda t: t[:3, :5, :2],
+        lambda t: t[:, ::2, :],
+        lambda t: t.transpose(0, 2),
+        lambda t: t[:4, :, :3].transpose(1, 2),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_hardsigmoid_backward_noncontiguous(view, dtype):
+    base_inp = torch.randn((10, 8, 5), dtype=dtype, device=flag_gems.device)
+    base_grad = torch.randn((10, 8, 5), dtype=dtype, device=flag_gems.device)
+    inp = view(base_inp)
+    grad_output = view(base_grad)
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_grad_output = utils.to_reference(grad_output, True)
+
+    ref_out = torch.ops.aten.hardsigmoid_backward(ref_grad_output, ref_inp)
+    res_out = flag_gems.hardsigmoid_backward(grad_output, inp)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
