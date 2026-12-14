@@ -27,10 +27,25 @@ def get_triton_extra_name():
         return "cuda"
 
 
+def get_dispatch_key():
+    try:
+        import torch
+
+        keyset = torch._C._dispatch_keys(torch.empty(0, device="cuda"))
+        if keyset.has(torch._C.DispatchKey.PrivateUse1):
+            return "PrivateUse1"
+        if keyset.has(torch._C.DispatchKey.CUDA):
+            return "CUDA"
+        return "CUDA"
+    except Exception:
+        return "CUDA"
+
+
 vendor_info = VendorDescriptor(
     vendor_name="iluvatar",
     device_name="cuda",
     device_query_cmd="ixsmi",
+    dispatch_key=get_dispatch_key(),
     triton_extra_name=get_triton_extra_name(),
     fp64_enabled=False,
     tle_enabled=True,
