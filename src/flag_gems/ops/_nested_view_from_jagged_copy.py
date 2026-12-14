@@ -19,11 +19,12 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops._nested_view_from_jagged import _nested_view_from_jagged
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
 
-_BLOCK_MAX = 65536
+_BLOCK_MAX = 4096
 _MAX_GRID = 65535
 
 
@@ -47,7 +48,7 @@ def _copy_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
     for base in range(pid * BLOCK, n_full, step):
         offs = base + tl.arange(0, BLOCK)
         offs = tl.max_contiguous(tl.multiple_of(offs, BLOCK), BLOCK)
-        tl.store(dst_ptr + offs, tl.load(src_ptr + offs), cache_modifier=".cs")
+        tl.store(dst_ptr + offs, tl.load(src_ptr + offs))
     if pid == 0:
         if n_full < n:
             tail = n_full + tl.arange(0, BLOCK)
@@ -68,12 +69,22 @@ def _copy_values(values):
         block = _BLOCK_MAX
         grid = (n + block - 1) // block
         exact = (n % block) == 0
-    if grid <= _MAX_GRID:
-        _copy_flat_kernel[(grid,)](
-            values, out, n, BLOCK=block, EXACT=exact, num_warps=1, num_stages=1
-        )
-    else:
-        _copy_kernel[(1024,)](values, out, n, BLOCK=block, num_warps=1, num_stages=4)
+    num_warps = min(16, max(1, block >> 8))
+    with torch_device_fn.device(values.device.index):
+        if grid <= _MAX_GRID:
+            _copy_flat_kernel[(grid,)](
+                values,
+                out,
+                n,
+                BLOCK=block,
+                EXACT=exact,
+                num_warps=num_warps,
+                num_stages=1,
+            )
+        else:
+            _copy_kernel[(1024,)](
+                values, out, n, BLOCK=block, num_warps=num_warps, num_stages=1
+            )
     return out
 
 
