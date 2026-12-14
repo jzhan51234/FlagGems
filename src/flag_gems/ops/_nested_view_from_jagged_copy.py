@@ -19,12 +19,14 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops._nested_view_from_jagged import _nested_view_from_jagged
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
 
-_BLOCK_MAX = 65536
-_MAX_GRID = 65535
+_LANE_BYTES = 8
+_WARP = 64
+_MAX_WARPS = 32
 
 
 @triton.jit
@@ -38,42 +40,39 @@ def _copy_flat_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr, EXACT: tl.conste
         tl.store(dst_ptr + offs, tl.load(src_ptr + offs, mask=mask), mask=mask)
 
 
-@triton.jit
-def _copy_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
-    """Grid-stride streaming copy, only used when cdiv(n, BLOCK) > 65535."""
-    pid = tl.program_id(0)
-    step = tl.num_programs(0) * BLOCK
-    n_full = (n // BLOCK) * BLOCK
-    for base in range(pid * BLOCK, n_full, step):
-        offs = base + tl.arange(0, BLOCK)
-        offs = tl.max_contiguous(tl.multiple_of(offs, BLOCK), BLOCK)
-        tl.store(dst_ptr + offs, tl.load(src_ptr + offs), cache_modifier=".cs")
-    if pid == 0:
-        if n_full < n:
-            tail = n_full + tl.arange(0, BLOCK)
-            mask = tail < n
-            tl.store(dst_ptr + tail, tl.load(src_ptr + tail, mask=mask), mask=mask)
+def _launch_shape(n, elem_size):
+    """Tile width and warp count for an element count and element size.
+
+    The warp count is the free parameter: once a lane owns ``_LANE_BYTES``, the
+    tile follows from it, which keeps the per-lane access width constant across
+    dtypes instead of letting it drift with a hard-coded tile. The tile shrinks
+    for launch-bound counts but never below one warp's worth of work, which
+    would leave lanes idle.
+    """
+    lane_group = _WARP * max(1, _LANE_BYTES // elem_size)
+    block = lane_group * _MAX_WARPS
+    while block > n and block > lane_group:
+        block //= 2
+    return block, max(1, block // lane_group)
 
 
 def _copy_values(values):
     """Allocate the owned destination and fill it with a Triton device copy."""
     n = values.numel()
     out = torch.empty_like(values)
-    if n <= _BLOCK_MAX:
-        # One program, no dispatch tail: cheapest possible launch.
-        block = triton.next_power_of_2(n)
-        grid = 1
-        exact = block == n
-    else:
-        block = _BLOCK_MAX
-        grid = (n + block - 1) // block
-        exact = (n % block) == 0
-    if grid <= _MAX_GRID:
+    block, num_warps = _launch_shape(n, values.element_size())
+    grid = triton.cdiv(n, block)
+    exact = (n % block) == 0
+    with torch_device_fn.device(values.device.index):
         _copy_flat_kernel[(grid,)](
-            values, out, n, BLOCK=block, EXACT=exact, num_warps=1, num_stages=1
+            values,
+            out,
+            n,
+            BLOCK=block,
+            EXACT=exact,
+            num_warps=num_warps,
+            num_stages=1,
         )
-    else:
-        _copy_kernel[(1024,)](values, out, n, BLOCK=block, num_warps=1, num_stages=4)
     return out
 
 
@@ -92,10 +91,11 @@ def _nested_view_from_jagged_copy(
     which is produced here by a Triton kernel before building the nested view.
 
     The copy is one flat BLOCK-wide tile per program, with the tile sized on the
-    host from the element count: a launch costs a fixed term plus a per-program
-    term on this backend, so a tensor that fits in one wide tile is copied by a
-    single program. A mask-free store is used when the tile divides the count
-    exactly. The payload bits are copied unchanged -- no cast, no arithmetic.
+    host so that every lane moves a fixed number of bytes whatever the dtype;
+    a launch costs a fixed term plus a per-program term on this backend, so the
+    tile also shrinks until a small tensor fits in a single program. A mask-free
+    store is used when the tile divides the count exactly. The payload bits are
+    copied unchanged -- no cast, no arithmetic.
     """
     logger.debug("GEMS _NESTED_VIEW_FROM_JAGGED_COPY")
 
