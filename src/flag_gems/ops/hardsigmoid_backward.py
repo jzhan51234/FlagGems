@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 _MAX_NDIM = 8
 
 _FLAT_BLOCK = 1024
-_ELEMS_PER_THREAD = 2
+_LANE_BYTES = 4
 _WARP = 64
 
 
@@ -102,17 +102,18 @@ def _hsb_strided(
     tl.store(o_ptr + offs, ro, mask=mask)
 
 
-def _launch_shape(n):
+def _launch_shape(n, elem_size):
+    elems = max(1, _LANE_BYTES // elem_size)
     # shrink the tile for launch-bound sizes, but never below one warp's worth
     # of work, which would starve each lane of access width
     block = _FLAT_BLOCK
-    while block > n and block > _WARP * _ELEMS_PER_THREAD:
+    while block > n and block > _WARP * elems:
         block //= 2
-    return block, block // (_WARP * _ELEMS_PER_THREAD)
+    return block, block // (_WARP * elems)
 
 
 def _flat_launch(g, s, out, n, fp64):
-    block, warps = _launch_shape(n)
+    block, warps = _launch_shape(n, g.element_size())
     _hsb_flat[(triton.cdiv(n, block),)](
         g,
         s,
@@ -188,7 +189,7 @@ def hardsigmoid_backward(grad_output, self):
         device=grad_output.device,
     )
 
-    block, warps = _launch_shape(n)
+    block, warps = _launch_shape(n, out.element_size())
     _hsb_strided[(triton.cdiv(n, block),)](
         grad_output,
         self,
